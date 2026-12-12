@@ -12,6 +12,9 @@ Toda la configuración va por variables de entorno (ver README.md).
 """
 
 import asyncio
+import base64
+import hashlib
+import json
 import os
 import random
 import smtplib
@@ -195,16 +198,46 @@ async def login_microsoft(page):
         raise ErrorLogin("Faltan UADE_EMAIL / UADE_PASSWORD en las variables de entorno.")
     log("Iniciando sesión en Microsoft…", page.url.split("?")[0])
 
-    email = page.locator('input[name="loginfmt"], input[type="email"]').first
-    await email.wait_for(state="visible", timeout=40000)
-    await email.fill(UADE_EMAIL)
-    await page.locator('#idSIButton9, input[type="submit"]').first.click()
+    # Con una sesión de Microsoft guardada puede volver solo a UADE, o mostrar "Elegí una cuenta".
+    email = page.locator('input[name="loginfmt"]:visible, input[type="email"]:visible').first
+    tiles = page.locator("#tilesHolder .table[role='button'], #tilesHolder [data-test-id]")
+    limite = time.time() + 40
+    while time.time() < limite:
+        if page.url.startswith(BASE):
+            log("Sesión de Microsoft reutilizada, sin contraseña.")
+            return
+        if await email.count():
+            break
+        if await tiles.count():
+            propia = tiles.filter(has_text=UADE_EMAIL)
+            if await propia.count():
+                await propia.first.click()
+                log("Cuenta elegida en 'Elegí una cuenta'.")
+            else:
+                await page.locator("#otherTile, #otherTileText").first.click()
+            await page.wait_for_timeout(2000)
+            continue
+        await page.wait_for_timeout(800)
+    if page.url.startswith(BASE):
+        return
+    if await email.count():
+        await email.fill(UADE_EMAIL)
+        await page.locator('#idSIButton9, input[type="submit"]').first.click()
+    elif not await page.locator('input[type="password"]:visible').count():
+        await guardar_debug(page, "login-sin-email")
+        raise ErrorLogin("No apareció el campo de mail de Microsoft (url: " + page.url.split("?")[0] + ").")
 
     # Contraseña: Microsoft (passwd) o ADFS federado (passwordInput)
     pwd = page.locator('input[name="passwd"]:visible, #passwordInput:visible, input[type="password"]:visible').first
-    try:
-        await pwd.wait_for(state="visible", timeout=40000)
-    except PWTimeout:
+    limite = time.time() + 40
+    while time.time() < limite and not await pwd.count():
+        if page.url.startswith(BASE):
+            log("Microsoft no pidió contraseña (sesión recordada).")
+            return
+        if await page.locator("#usernameError").count():
+            break
+        await page.wait_for_timeout(800)
+    if not await pwd.count():
         await guardar_debug(page, "login-sin-password")
         err = await page.locator("#usernameError").all_inner_texts()
         raise ErrorLogin("No apareció el campo de contraseña. " + " ".join(err))
@@ -308,17 +341,173 @@ async def buscar(pack_page):
     return packs
 
 
-# ------------------------------ Bucle principal --------------------------
+# --------------------- Estado persistente y sesión cifrada ----------------
+# En GitHub Actions cada ejecución empieza de cero: lo que hay que recordar entre
+# ejecuciones se guarda en STATE_DIR (el workflow lo conserva con actions/cache).
 
-async def main():
-    log(f"Vigía iniciado. Turno={TURNO} Año={ANIO_ACADEMICO} Vigilar años={VIGILAR_ANIOS} packs={VIGILAR_PACKS} "
-        f"cada {INTERVALO_SEG}s (+{JITTER_SEG}s).")
-    estado = Estado()
-    fallos = 0
-    avisado_falla = False
-    ultimo_heartbeat = time.time()
-    arranque_avisado = False
+STATE_DIR = os.environ.get("STATE_DIR", "")
+MODO = os.environ.get("MODO", "loop")  # "loop" = proceso permanente · "once" = una revisión y termina
 
+
+def _ruta(nombre):
+    return os.path.join(STATE_DIR, nombre) if STATE_DIR else None
+
+
+def cargar_estado():
+    r = _ruta("estado.json")
+    if r and os.path.exists(r):
+        try:
+            with open(r, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            log("No pude leer el estado guardado:", repr(e))
+    return {}
+
+
+def guardar_estado(st):
+    r = _ruta("estado.json")
+    if not r:
+        return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(r, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+
+
+def _fernet():
+    # Clave derivada de tu contraseña: sólo quien tiene el secret puede descifrar la sesión.
+    from cryptography.fernet import Fernet
+    clave = hashlib.sha256(b"uade-vigia-sesion:" + UADE_PASSWORD.encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(clave))
+
+
+def cargar_sesion():
+    r = _ruta("sesion.bin")
+    if not (r and os.path.exists(r) and UADE_PASSWORD):
+        return None
+    try:
+        with open(r, "rb") as f:
+            return json.loads(_fernet().decrypt(f.read()))
+    except Exception:
+        log("La sesión guardada no sirve (¿cambió la contraseña?); se inicia sesión de nuevo.")
+        return None
+
+
+def guardar_sesion(storage):
+    r = _ruta("sesion.bin")
+    if not (r and UADE_PASSWORD):
+        return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(r, "wb") as f:
+        f.write(_fernet().encrypt(json.dumps(storage).encode()))
+
+
+# ------------------------- Reacción a cada resultado ----------------------
+
+def estado_desde(st):
+    e = Estado()
+    e.vacantes = st.get("vacantes", {})
+    e.conocidos = set(st["conocidos"]) if st.get("conocidos") is not None else None
+    return e
+
+
+def volcar_estado(st, e):
+    st["vacantes"] = e.vacantes
+    st["conocidos"] = sorted(e.conocidos) if e.conocidos is not None else None
+
+
+def procesar_exito(st, estado, packs):
+    vig, liberados, nuevos, _ = estado.procesar(packs)
+    volcar_estado(st, estado)
+    log("Vigilados:", ", ".join(f"{p['desc']}={p['vacantes']}" for p in vig) or "(ninguno)")
+
+    if st.get("avisado_falla"):
+        avisar("✅ Vigía UADE funcionando de nuevo", "La búsqueda volvió a funcionar.\n\n" +
+               "\n".join(describir(p) for p in vig))
+    st["fallos"], st["avisado_falla"] = 0, False
+    st.pop("login_bloqueado_hasta", None)
+
+    if not st.get("arranque_avisado"):
+        st["arranque_avisado"] = True
+        st["ultimo_heartbeat"] = time.time()
+        avisar("👀 Vigía UADE iniciado",
+               "Ya estoy vigilando estos packs (te aviso cuando alguno tenga vacantes o aparezca uno nuevo):\n\n" +
+               ("\n".join(describir(p) for p in vig) or "(ninguno coincide con VIGILAR_ANIOS / VIGILAR_PACKS)"))
+
+    if liberados:
+        avisar("🚨 ¡HAY VACANTE en UADE! " + ", ".join(p["desc"] for p in liberados),
+               "Se liberaron vacantes:\n\n" +
+               "\n".join(("[NUEVO] " if p in nuevos else "") + describir(p) for p in liberados) +
+               "\n\nAnotate desde https://inscripciones.uade.edu.ar/ → Inscribite → ¡INSCRIBIRME AL PACK!",
+               urgente=True)
+    nuevos_sin_vacante = [p for p in nuevos if p not in liberados]
+    if nuevos_sin_vacante:
+        avisar("🆕 Nuevo pack en UADE: " + ", ".join(p["desc"] for p in nuevos_sin_vacante),
+               "Apareció un pack nuevo en los años que vigilás (todavía sin vacantes, lo sigo mirando):\n\n" +
+               "\n".join(describir(p) for p in nuevos_sin_vacante))
+
+    if HEARTBEAT_HORAS and time.time() - st.get("ultimo_heartbeat", time.time()) > HEARTBEAT_HORAS * 3600:
+        st["ultimo_heartbeat"] = time.time()
+        avisar("💤 Vigía UADE: sigo vigilando",
+               "Todo en orden, sin novedades.\n\n" + "\n".join(describir(p) for p in vig))
+
+
+def procesar_falla(st, e):
+    """Registra la falla y avisa si corresponde. Devuelve cuántos segundos esperar (modo loop)."""
+    st["fallos"] = st.get("fallos", 0) + 1
+    if isinstance(e, ErrorLogin):
+        log("ERROR de login:", e)
+        st["login_bloqueado_hasta"] = time.time() + 3600  # no insistir: evita bloqueos de la cuenta
+        if not st.get("avisado_falla"):
+            avisar("⚠️ Vigía UADE: no puedo iniciar sesión",
+                   f"{e}\n\nReintento dentro de una hora. Si cambiaste la contraseña, actualizá el secret UADE_PASSWORD.")
+            st["avisado_falla"] = True
+        return 3600
+    log(f"ERROR ({st['fallos']}):", repr(e))
+    if not isinstance(e, ErrorSesion):
+        traceback.print_exc()
+    if st["fallos"] >= FALLOS_PARA_AVISAR and not st.get("avisado_falla"):
+        avisar("⚠️ Vigía UADE: falla repetida",
+               f"Falló {st['fallos']} veces seguidas. Último error:\n{e}\n\nSigo reintentando y te aviso cuando se recupere.")
+        st["avisado_falla"] = True
+    return min(INTERVALO_SEG * (2 ** min(st["fallos"], 4)), 1800)
+
+
+def nuevo_contexto_kwargs(storage=None):
+    kw = dict(locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
+    if storage:
+        kw["storage_state"] = storage
+    return kw
+
+
+# ------------------------------ Modos de ejecución ------------------------
+
+async def main_once():
+    """Una sola revisión (GitHub Actions / cron). El estado vive en STATE_DIR."""
+    st = cargar_estado()
+    if st.get("login_bloqueado_hasta", 0) > time.time():
+        log("Login en pausa tras un error reciente; no se intenta hasta",
+            datetime.fromtimestamp(st["login_bloqueado_hasta"], AR).strftime("%H:%M"))
+        return
+    estado = estado_desde(st)
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=HEADLESS, args=["--disable-dev-shm-usage", "--no-sandbox"])
+        context = await browser.new_context(**nuevo_contexto_kwargs(cargar_sesion()))
+        try:
+            pack_page = await abrir_pagina_pack(context)
+            packs = await buscar(pack_page)
+            procesar_exito(st, estado, packs)
+            guardar_sesion(await context.storage_state())
+        except Exception as e:
+            procesar_falla(st, e)
+        finally:
+            await browser.close()
+    guardar_estado(st)
+
+
+async def main_loop():
+    """Proceso permanente (Render worker, servidor propio)."""
+    st = cargar_estado()
+    estado = estado_desde(st)
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=HEADLESS, args=["--disable-dev-shm-usage", "--no-sandbox"])
         context = None
@@ -329,64 +518,25 @@ async def main():
                 if pack_page is None:
                     if context:
                         await context.close()
-                    context = await browser.new_context(locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
+                    context = await browser.new_context(**nuevo_contexto_kwargs(cargar_sesion()))
                     pack_page = await abrir_pagina_pack(context)
-
+                    guardar_sesion(await context.storage_state())
                 packs = await buscar(pack_page)
-                vig, liberados, nuevos, primera = estado.procesar(packs)
-                log("Vigilados:", ", ".join(f"{p['desc']}={p['vacantes']}" for p in vig) or "(ninguno)")
-
-                if avisado_falla:
-                    avisar("✅ Vigía UADE funcionando de nuevo", "La búsqueda volvió a funcionar.\n\n" +
-                           "\n".join(describir(p) for p in vig))
-                fallos, avisado_falla = 0, False
-
-                if not arranque_avisado:
-                    arranque_avisado = True
-                    avisar("👀 Vigía UADE iniciado",
-                           "Ya estoy vigilando estos packs (te aviso cuando alguno tenga vacantes o aparezca uno nuevo):\n\n" +
-                           ("\n".join(describir(p) for p in vig) or "(ninguno coincide con VIGILAR_ANIOS / VIGILAR_PACKS)"))
-
-                if liberados:
-                    avisar("🚨 ¡HAY VACANTE en UADE! " + ", ".join(p["desc"] for p in liberados),
-                           "Se liberaron vacantes:\n\n" +
-                           "\n".join(("[NUEVO] " if p in nuevos else "") + describir(p) for p in liberados) +
-                           "\n\nAnotate desde https://inscripciones.uade.edu.ar/ → Inscribite → ¡INSCRIBIRME AL PACK!",
-                           urgente=True)
-                nuevos_sin_vacante = [p for p in nuevos if p not in liberados]
-                if nuevos_sin_vacante:
-                    avisar("🆕 Nuevo pack en UADE: " + ", ".join(p["desc"] for p in nuevos_sin_vacante),
-                           "Apareció un pack nuevo en los años que vigilás (todavía sin vacantes, lo sigo mirando):\n\n" +
-                           "\n".join(describir(p) for p in nuevos_sin_vacante))
-
-                if HEARTBEAT_HORAS and time.time() - ultimo_heartbeat > HEARTBEAT_HORAS * 3600:
-                    ultimo_heartbeat = time.time()
-                    avisar("💤 Vigía UADE: sigo vigilando",
-                           "Todo en orden, sin novedades.\n\n" + "\n".join(describir(p) for p in vig))
-
-            except ErrorLogin as e:
-                fallos += 1
-                log("ERROR de login:", e)
-                pack_page = None
-                if not avisado_falla:
-                    avisar("⚠️ Vigía UADE: no puedo iniciar sesión",
-                           f"{e}\n\nReintento cada hora. Si cambiaste la contraseña, actualizala en Render (UADE_PASSWORD).")
-                    avisado_falla = True
-                espera = 3600  # no insistir: evita bloqueos de la cuenta
+                procesar_exito(st, estado, packs)
             except Exception as e:
-                fallos += 1
-                log(f"ERROR ({fallos}):", repr(e))
-                if not isinstance(e, ErrorSesion):
-                    traceback.print_exc()
                 pack_page = None  # la próxima vuelta reabre sesión
-                if fallos >= FALLOS_PARA_AVISAR and not avisado_falla:
-                    avisar("⚠️ Vigía UADE: falla repetida",
-                           f"Falló {fallos} veces seguidas. Último error:\n{e}\n\nSigo reintentando y te aviso cuando se recupere.")
-                    avisado_falla = True
-                espera = min(INTERVALO_SEG * (2 ** min(fallos, 4)), 1800)
-
+                espera = procesar_falla(st, e)
+            guardar_estado(st)
             log(f"Próxima búsqueda en {int(espera)} s.")
             await asyncio.sleep(espera)
+
+
+async def main():
+    log(f"Vigía iniciado (modo {MODO}). Turno={TURNO} Año={ANIO_ACADEMICO} Vigilar años={VIGILAR_ANIOS} packs={VIGILAR_PACKS}.")
+    if MODO == "once":
+        await main_once()
+    else:
+        await main_loop()
 
 
 if __name__ == "__main__":
