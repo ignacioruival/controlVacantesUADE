@@ -1,0 +1,60 @@
+name: Vigía de vacantes UADE
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # cada 10 minutos (GitHub a veces lo atrasa unos minutos)
+  workflow_dispatch:          # botón "Run workflow" para correrlo a mano
+
+# Nunca dos revisiones a la vez (comparten el estado guardado).
+concurrency:
+  group: vigia
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    container: mcr.microsoft.com/playwright/python:v1.57.0-noble
+    steps:
+      - uses: actions/checkout@v4
+
+      # Estado de la revisión anterior (vacantes vistas, packs conocidos, sesión cifrada).
+      - name: Recuperar estado
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: vigia-state-${{ github.run_id }}
+          restore-keys: vigia-state-
+
+      - name: Instalar dependencias
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Revisar vacantes
+        run: python vigia.py
+        env:
+          MODO: once
+          STATE_DIR: state
+          # Secretos (Settings → Secrets and variables → Actions → Secrets)
+          UADE_EMAIL: ${{ secrets.UADE_EMAIL }}
+          UADE_PASSWORD: ${{ secrets.UADE_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          # Configuración (Settings → Secrets and variables → Actions → Variables); si no están, usa estos valores
+          TURNO: ${{ vars.TURNO || '10154' }}
+          ANIO_ACADEMICO: ${{ vars.ANIO_ACADEMICO || '-1' }}
+          VIGILAR_ANIOS: ${{ vars.VIGILAR_ANIOS || 'CUARTO AÑO,QUINTO AÑO' }}
+          VIGILAR_PACKS: ${{ vars.VIGILAR_PACKS || '' }}
+          HEARTBEAT_HORAS: ${{ vars.HEARTBEAT_HORAS || '24' }}
+          FALLOS_PARA_AVISAR: ${{ vars.FALLOS_PARA_AVISAR || '3' }}
+
+      - name: Guardar estado
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: vigia-state-${{ github.run_id }}-${{ github.run_attempt }}
