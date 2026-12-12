@@ -281,6 +281,11 @@ async def abrir_pagina_pack(context):
             raise ErrorSesion("Después del login no aparece la sesión en inscripciones.uade.edu.ar.")
 
     link = page.locator('a.link-inscripciones[data-linkid*="InscripcionPackBuscar"]').first
+    # Los botones de inscripción se cargan por AJAX unos segundos después de abrir la página.
+    try:
+        await link.wait_for(state="attached", timeout=45000)
+    except PWTimeout:
+        pass
     url_pack = PACK_URL
     pack_page = None
     if await link.count():
