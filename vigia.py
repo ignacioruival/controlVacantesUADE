@@ -483,6 +483,9 @@ def nuevo_contexto_kwargs(storage=None):
 
 async def main_once():
     """Una sola revisión (GitHub Actions / cron). El estado vive en STATE_DIR."""
+    if not (UADE_EMAIL and UADE_PASSWORD):
+        log("Faltan los secrets UADE_EMAIL / UADE_PASSWORD: no hago nada hasta que estén cargados.")
+        return
     st = cargar_estado()
     if st.get("login_bloqueado_hasta", 0) > time.time():
         log("Login en pausa tras un error reciente; no se intenta hasta",
